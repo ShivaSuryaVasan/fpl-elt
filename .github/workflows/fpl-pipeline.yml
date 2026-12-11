@@ -1,0 +1,41 @@
+name: FPL pipeline
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build pipeline images
+        run: docker compose build
+
+      - name: Start ClickHouse and wait for raw tables
+        run: |
+          docker compose up -d clickhouse
+          for attempt in {1..60}; do
+            if tables=$(curl --fail --silent --max-time 2 \
+              --data "SELECT count() FROM system.tables WHERE database = 'raw' AND name IN ('chips', 'players', 'player_stats', 'player_types', 'fixtures', 'gameweeks', 'teams')" \
+              http://127.0.0.1:8123/) && [[ "$tables" == "7" ]]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "ClickHouse raw tables were not ready in time." >&2
+          exit 1
+
+      - name: Ingest FPL data
+        run: docker compose run --rm ingestion
+
+      - name: Run dbt transformations
+        run: docker compose run --rm dbt run
+
+      - name: Show ClickHouse logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 100 clickhouse
